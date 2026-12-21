@@ -2,30 +2,62 @@ import * as t from "@babel/types";
 
 import {
   semanticStaticPropertyKey,
+  semanticWriteSiteTarget,
   semanticWriteTargets,
   unwrapJavaScriptExpression,
 } from "./javascriptAstValues.js";
-import { traverseJavaScriptAstSteps } from "./javascriptSemanticTraversal.js";
+import { traverseJavaScriptValueAstSteps } from "./javascriptSemanticTraversal.js";
 
-/** Match Electron's supported module entry points. */
+export const ELECTRON_REFERENCE_KINDS: ReadonlySet<string> = new Set([
+  "static-import",
+  "dynamic-import",
+  "require",
+]);
+
 export const ELECTRON_MODULE =
   /^electron(?:\/(?:common|main|renderer|utility))?$/u;
 
-/**
- * Electron's CommonJS exports define no `default` member, so a leading
- * `default` segment can only denote the module object itself, as an ES module
- * default import (`import electron from "electron"`) binds it.
- */
+type ModuleReference = {
+  readonly value: {
+    readonly kind: string;
+    readonly loader?: string;
+    readonly loader_authority?: "candidate";
+    readonly operation: "load" | "resolve";
+    readonly specifier: string | null;
+  };
+};
+
+export const referencesElectronModule = (
+  references: readonly ModuleReference[],
+): boolean =>
+  references.some(
+    ({ value }) =>
+      value.operation === "load" &&
+      ELECTRON_REFERENCE_KINDS.has(value.kind) &&
+      value.loader !== "factory-loader" &&
+      value.loader_authority !== "candidate" &&
+      value.specifier !== null &&
+      ELECTRON_MODULE.test(value.specifier),
+  );
+
+export const referencesUnresolvedModule = (
+  references: readonly ModuleReference[],
+): boolean =>
+  references.some(
+    ({ value }) =>
+      value.operation === "load" &&
+      ELECTRON_REFERENCE_KINDS.has(value.kind) &&
+      value.specifier === null,
+  );
+
 export const electronExportPath = (
   importedPath: readonly string[],
 ): readonly string[] =>
   importedPath[0] === "default" ? importedPath.slice(1) : importedPath;
 
-/** Static identity recovery cannot establish the absence of Electron usage. */
 export const ELECTRON_IDENTITY_LIMITATION =
   "Electron API identity follows proven lexical module aliases and structurally verified module-namespace interop. Other reassignments, dynamic selections, and visibly overwritten namespace members are unresolved; missing findings do not establish absence. Arbitrary call side effects and runtime registration are not evaluated.";
 
-/** Preserve exact property segments instead of flattening literal dotted keys. */
 export const electronMemberPath = (
   node: t.Node,
 ): {
@@ -41,10 +73,8 @@ export const electronMemberPath = (
   return { root, members: members.toReversed() };
 };
 
-/** A known intrinsic callable and its examined positional arguments. */
 export interface JavaScriptIntrinsicInvocation {
   readonly kind: "known" | "opaque";
-  /** The original bound receiver; rebinding cannot replace it. */
   readonly receiver?: t.Node;
   readonly path: readonly string[];
   readonly arguments:
@@ -52,19 +82,28 @@ export interface JavaScriptIntrinsicInvocation {
     | undefined;
 }
 
-/** Index member and binding writes through caller-proven lexical identities. */
 export function* collectJavaScriptIdentityWritesSteps(
   program: t.Program,
+  erasedSyntaxNodes: WeakSet<t.Node>,
   origin: (
     root: t.Node,
     kind: "binding" | "member" | "opaque-call",
-  ) => readonly string[] | undefined,
+    writeSite: t.Node,
+  ) => readonly (readonly (string | null)[])[],
   intrinsicInvocation: (
     node: t.CallExpression | t.OptionalCallExpression,
   ) => JavaScriptIntrinsicInvocation | undefined,
   staticString: (node: t.Node | undefined) => string | undefined,
   freshObject: (node: t.Node) => boolean,
   retain: (node: t.Node, path: readonly (string | null)[]) => void,
+  observeInvocation?: (
+    node:
+      | t.CallExpression
+      | t.OptionalCallExpression
+      | t.NewExpression
+      | t.TaggedTemplateExpression,
+    invocation: JavaScriptIntrinsicInvocation | undefined,
+  ) => void,
 ): Generator<void> {
   const objectMutators = new Set([
     "defineProperty",
@@ -79,13 +118,24 @@ export function* collectJavaScriptIdentityWritesSteps(
     "setPrototypeOf",
   ]);
   const keyedMutators = new Set(["set", "deleteProperty", "defineProperty"]);
-  yield* traverseJavaScriptAstSteps(program, {
+  yield* traverseJavaScriptValueAstSteps(program, erasedSyntaxNodes, {
     enter: (node) => {
-      if (t.isCallExpression(node) || t.isOptionalCallExpression(node)) {
-        const invocation = intrinsicInvocation(node);
+      if (
+        t.isCallExpression(node) ||
+        t.isOptionalCallExpression(node) ||
+        t.isNewExpression(node) ||
+        t.isTaggedTemplateExpression(node)
+      ) {
+        const invocation =
+          t.isNewExpression(node) || t.isTaggedTemplateExpression(node)
+            ? undefined
+            : intrinsicInvocation(node);
+        observeInvocation?.(node, invocation);
+        if (t.isNewExpression(node) || t.isTaggedTemplateExpression(node))
+          return;
         if (invocation?.kind === "opaque") {
-          const scope = origin(node, "opaque-call");
-          if (scope !== undefined) retain(node, scope);
+          for (const scope of origin(node, "opaque-call", node))
+            retain(node, scope);
           return;
         }
         const callee = invocation?.path;
@@ -96,8 +146,6 @@ export function* collectJavaScriptIdentityWritesSteps(
           (owner === "Object" && objectMutators.has(method ?? "")) ||
           (owner === "Reflect" && reflectMutators.has(method ?? ""))
         ) {
-          // Reflect.set can write through its explicit receiver as well as
-          // dispatching through its target. Both identities need examination.
           const targets =
             owner === "Reflect" &&
             method === "set" &&
@@ -111,47 +159,43 @@ export function* collectJavaScriptIdentityWritesSteps(
                 ]
               : [arguments_?.[0]];
           for (const target of targets) {
-            // A known mutator with an opaque argument list can overwrite any
-            // captured intrinsic. Do not turn an unexamined target into proof.
             if (target === undefined || t.isSpreadElement(target)) {
-              const scope = origin(node, "opaque-call");
-              if (scope !== undefined) retain(node, scope);
+              for (const scope of origin(node, "opaque-call", node))
+                retain(node, scope);
             }
             if (t.isNode(target) && !t.isSpreadElement(target)) {
-              const { root, members } = electronMemberPath(target);
-              const exported = origin(root, "member");
-              if (exported !== undefined) {
+              const identities = origin(target, "member", node);
+              if (identities.length > 0) {
                 const key = keyedMutators.has(method ?? "")
                   ? [staticString(arguments_?.[1]) ?? null]
-                  : [];
-                retain(node, [...exported, ...members, ...key]);
+                  : [null];
+                for (const identity of identities)
+                  retain(node, [...identity, ...key]);
               } else if (!freshObject(target)) {
-                const scope = origin(node, "opaque-call");
-                if (scope !== undefined) retain(node, scope);
+                for (const scope of origin(node, "opaque-call", node))
+                  retain(node, scope);
               }
             }
           }
         }
       }
-      const target = t.isAssignmentExpression(node)
-        ? node.left
-        : t.isUpdateExpression(node)
-          ? node.argument
-          : t.isUnaryExpression(node, { operator: "delete" })
-            ? node.argument
-            : t.isForOfStatement(node) || t.isForInStatement(node)
-              ? node.left
-              : undefined;
-      if (target === undefined) return;
+      const target = semanticWriteSiteTarget(node);
+      if (target === null) return;
       for (const leaf of semanticWriteTargets(target)) {
         if (t.isIdentifier(leaf)) {
-          const exported = origin(leaf, "binding");
-          if (exported !== undefined) retain(node, exported);
+          for (const identity of origin(leaf, "binding", node))
+            retain(node, identity);
           continue;
         }
-        const { root, members } = electronMemberPath(leaf);
-        const exported = origin(root, "member");
-        if (exported !== undefined) retain(node, [...exported, ...members]);
+        const member = unwrapJavaScriptExpression(leaf).node;
+        if (
+          !t.isMemberExpression(member) &&
+          !t.isOptionalMemberExpression(member)
+        )
+          continue;
+        const key = semanticStaticPropertyKey(member.property, member.computed);
+        for (const identity of origin(member.object, "member", node))
+          retain(node, [...identity, key]);
       }
     },
   });
